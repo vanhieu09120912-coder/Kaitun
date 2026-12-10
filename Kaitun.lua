@@ -1,0 +1,724 @@
+--=====================================================================
+--  KAITUN BLOX FRUITS  •  ALL IN ONE   (standalone, v1.0)
+--  Farm level / quest / fruit / stat / haki / chest / anti-afk
+--  Không cần key, không load file ngoài. Chỉnh hết ở bảng Config.
+--=====================================================================
+
+if type(getgenv().KaitunDestroy) == "function" then
+    pcall(getgenv().KaitunDestroy)
+end
+
+local Players            = game:GetService("Players")
+local ReplicatedStorage  = game:GetService("ReplicatedStorage")
+local StarterGui         = game:GetService("StarterGui")
+local VirtualUser        = game:GetService("VirtualUser")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local TeleportService    = game:GetService("TeleportService")
+local Workspace          = game:GetService("Workspace")
+
+local LP   = Players.LocalPlayer
+local unpackFn = table.unpack or unpack
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 20)
+local CommF   = Remotes and Remotes:WaitForChild("CommF_", 20)
+
+--========================= CONFIG =========================
+local Config = {
+    Team              = "Pirates",     -- "Pirates" | "Marines"
+    FucusOnLevel      = true,
+
+    AutoFarm          = true,
+    AutoQuest         = true,
+    AutoAttack        = true,
+    AutoStats         = true,
+    AutoHaki          = true,
+    AutoFightingStyle = true,
+    AutoFruitSniper   = false,
+    AutoChest         = false,
+    AntiAFK           = true,
+    AutoRejoin        = true,
+
+    AutoReset         = true,          -- rơi khỏi map thì tự chết để hồi sinh
+    FruitSniperDelay  = 8,             -- giây giữa 2 lượt quét trái
+    AttackSpeed       = 0.12,          -- giây giữa 2 lần đánh
+    AttackRange       = 8,             -- khoảng cách đứng so với mob
+    BringMob          = true,          -- kéo mob theo (tp mob -> tp lại)
+
+    FruitSkills       = {"Z", "X", "C", "V"},
+
+    -- tỉ lệ cộng điểm (%)
+    Stats = {
+        ["Melee"]       = 40,
+        ["Defense"]     = 30,
+        ["Sword"]       = 15,
+        ["Gun"]         = 5,
+        ["Demon Fruit"] = 10,
+    },
+
+    -- trái ưu tiên khi bật fruit sniper
+    Fruits = {
+        Primary = {"Dough-Dough", "Dragon-Dragon", "Buddha-Buddha"},
+        Normal  = {"Flame-Flame", "Light-Light", "Magma-Magma"},
+    },
+
+    -- Bảng quest dự phòng: dùng khi chưa đọc được quest trên UI
+    -- (mỗi dòng: { level, "tên quest = tên mob" })
+    -- Bạn tự thêm dòng khi farm tới vùng mới, hoặc cứ nhận quest tay 1 lần,
+    -- script sẽ tự nhớ tên và chạy lại quest đó mãi.
+    QuestTable = {
+        {1,   "Bandit"},
+        {10,  "Monkey"},
+        {15,  "Gorilla"},
+        {30,  "Pirate"},
+        {35,  "Brute"},
+        {40,  "Desert Bandit"},
+        {60,  "Snow Bandit"},
+        {75,  "Snowman"},
+    },
+}
+
+-- cho phép dùng đúng kiểu config của bản mẫu (getgenv().Setting)
+if type(getgenv().Setting) == "table" then
+    for k, v in pairs(getgenv().Setting) do
+        if Config[k] ~= nil then Config[k] = v end
+    end
+end
+if type(getgenv().Fruits) == "table" then
+    Config.Fruits = getgenv().Fruits
+end
+
+--========================= HELPERS =========================
+local running = true
+
+local function log(...)
+    print("[Kaitun]", ...)
+end
+
+local function notify(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = 4,
+        })
+    end)
+end
+
+local function getChar()
+    local c = LP.Character
+    if not c then return nil end
+    local hum = c:FindFirstChildOfClass("Humanoid")
+    local root = c:FindFirstChild("HumanoidRootPart")
+    if hum and root and hum.Health > 0 then
+        return c, hum, root
+    end
+    return nil
+end
+
+local function tpTo(cf)
+    local _, _, root = getChar()
+    if not root then return false end
+    if typeof(cf) == "Vector3" then
+        cf = CFrame.new(cf + Vector3.new(0, 3, 0))
+    end
+    pcall(function() root.CFrame = cf end)
+    return true
+end
+
+local function invoke(...)
+    if not CommF then return nil end
+    local args = {...}
+    local ok, res = pcall(function()
+        return CommF:InvokeServer(unpackFn(args))
+    end)
+    if ok then return res end
+    return nil
+end
+
+local function dataValue(...)
+    local d = LP:FindFirstChild("Data")
+    if not d then return nil end
+    for _, name in ipairs({...}) do
+        local v = d:FindFirstChild(name)
+        if v and v:IsA("ValueBase") then return v.Value end
+    end
+    return nil
+end
+
+local function getLevel()  return tonumber(dataValue("Level")) or 1 end
+local function getPoints() return tonumber(dataValue("Points", "StatPoints", "Point")) or 0 end
+local function getBeli()   return tonumber(dataValue("Beli", "Money", "Cash")) or 0 end
+
+--========================= QUEST =========================
+local lastQuest = { name = nil, level = nil, amount = nil }
+local questCacheAt = -math.huge
+
+local function trim(s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function readQuestUI()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    local root = pg:FindFirstChild("Main") or pg
+    local ok, result = pcall(function()
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("TextLabel") then
+                local txt = d.Text
+                if txt and #txt > 3 and #txt < 120 then
+                    local num, name = txt:match("Defeat%s*(%d+)%s*([%a][%w%s%-'’]*)")
+                    if not name then
+                        num, name = txt:match("Đánh bại%s*(%d+)%s*([%a][%w%s%-'’]*)")
+                    end
+                    if not name then
+                        num, name = txt:match("%[(%d+)%]%s*([%a][%w%s%-'’]*)")
+                    end
+                    if name then
+                        name = trim(name)
+                        if #name >= 3 then
+                            return { name = name, amount = tonumber(num) }
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end)
+    if ok then return result end
+    return nil
+end
+
+local function refreshQuest()
+    if os.clock() - questCacheAt < 1.5 then return end
+    questCacheAt = os.clock()
+    local q = readQuestUI()
+    if q and q.name then
+        if lastQuest.name ~= q.name then
+            log("Quest hiện tại:", q.name)
+        end
+        lastQuest.name   = q.name
+        lastQuest.amount = q.amount
+        lastQuest.level  = getLevel()
+    end
+end
+
+local function questFromTable()
+    local lvl = getLevel()
+    local best = nil
+    for _, row in ipairs(Config.QuestTable) do
+        if lvl >= row[1] then best = row end
+    end
+    if best then return best[2], best[1] end
+    return nil
+end
+
+local function questLevelByName(name)
+    for _, row in ipairs(Config.QuestTable) do
+        if row[2] == name then return row[1] end
+    end
+    return nil
+end
+
+local lastQuestTry = -math.huge
+local function ensureQuest()
+    if not Config.AutoQuest then return end
+    if os.clock() - lastQuestTry < 2 then return end
+    lastQuestTry = os.clock()
+
+    local name = lastQuest.name
+    local level = nil
+    if name then
+        level = questLevelByName(name) or lastQuest.level or getLevel()
+    else
+        local n, l = questFromTable()
+        if n then name, level = n, l end
+    end
+    if not name then return end
+
+    local ok, res = pcall(function()
+        return CommF:InvokeServer("StartQuest", name, level)
+    end)
+    if not ok then
+        pcall(function() CommF:InvokeServer("StartQuest", name) end)
+    end
+    return res
+end
+
+--========================= ENEMY =========================
+local function getEnemyFolder()
+    local f = Workspace:FindFirstChild("Enemies")
+    if f then return f end
+    return nil
+end
+
+local function findEnemies(name)
+    local folder = getEnemyFolder()
+    local list = {}
+    if not folder then return list end
+    for _, m in ipairs(folder:GetChildren()) do
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        local root = m:FindFirstChild("HumanoidRootPart")
+        if hum and root and hum.Health > 0 then
+            local match = false
+            if not name then
+                match = true
+            elseif m.Name == name then
+                match = true
+            elseif string.find(m.Name, name, 1, true) then
+                match = true
+            elseif string.find(name, m.Name, 1, true) then
+                match = true
+            end
+            if match then
+                table.insert(list, m)
+            end
+        end
+    end
+    return list
+end
+
+--========================= COMBAT =========================
+local function getFruitTool()
+    local bp = LP:FindFirstChild("Backpack")
+    if not bp then return nil end
+    local all = {}
+    for _, g in ipairs({"Primary", "Normal"}) do
+        for _, f in ipairs(Config.Fruits[g] or {}) do
+            table.insert(all, f)
+        end
+    end
+    for _, t in ipairs(bp:GetChildren()) do
+        if t:IsA("Tool") then
+            for _, f in ipairs(all) do
+                if t.Name == f then return t end
+            end
+        end
+    end
+    -- không có trái trong config thì lấy trái đầu tiên tìm được (tên có dấu -)
+    for _, t in ipairs(bp:GetChildren()) do
+        if t:IsA("Tool") and string.find(t.Name, "-", 1, true) then
+            return t
+        end
+    end
+    return nil
+end
+
+local function equipFruit()
+    local char = LP.Character
+    if not char then return end
+    if char:FindFirstChildOfClass("Tool") then return end
+    local bp = LP:FindFirstChild("Backpack")
+    if not bp then return end
+    local tool = getFruitTool()
+    if tool and tool.Parent == bp then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum:EquipTool(tool) end) end
+    end
+end
+
+local function attackOnce()
+    local char = LP.Character
+    if not char then return end
+    equipFruit()
+    local tool = char:FindFirstChildOfClass("Tool")
+    if tool then
+        for _, key in ipairs(Config.FruitSkills) do
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(true, key, false, game)
+                task.wait(0.02)
+                VirtualInputManager:SendKeyEvent(false, key, false, game)
+            end)
+        end
+        pcall(function() tool:Activate() end)
+    end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton1(Vector2.new(0, 0))
+    end)
+end
+
+--========================= LOOPS =========================
+local function farmLoop()
+    while running do
+        if not Config.AutoFarm then
+            task.wait(0.5)
+        else
+            local ok = pcall(function()
+            refreshQuest()
+            local name = lastQuest.name
+            local enemies = findEnemies(name)
+
+            if #enemies == 0 then
+                ensureQuest()
+                task.wait(1)
+                return
+            end
+
+            local target = enemies[1]
+            local th = target:FindFirstChildOfClass("Humanoid")
+            local troot = target:FindFirstChild("HumanoidRootPart")
+            if not (th and troot) then task.wait(0.2) return end
+
+            local _, hum, root = getChar()
+            if not root then task.wait(0.5) return end
+            if Config.AutoReset and root.Position.Y < -300 then
+                pcall(function() hum.Health = 0 end)
+                task.wait(3)
+                return
+            end
+
+            local t0 = os.clock()
+            while running and Config.AutoFarm and th.Parent and th.Health > 0 and (os.clock() - t0) < 6 do
+                local _, _, r = getChar()
+                if not r then break end
+                pcall(function()
+                    r.CFrame = troot.CFrame * CFrame.new(0, Config.AttackRange * 0.6, Config.AttackRange * 0.4)
+                end)
+                if Config.AutoAttack then attackOnce() end
+                task.wait(Config.AttackSpeed)
+            end
+        end)
+            if not ok then task.wait(0.3) end
+            task.wait(0.05)
+        end
+    end
+end
+
+local statCounters = {}
+local STAT_ORDER = {"Melee", "Defense", "Sword", "Gun", "Demon Fruit"}
+
+local function pickStat()
+    local best, bestScore = nil, -math.huge
+    for _, n in ipairs(STAT_ORDER) do
+        local w = Config.Stats[n] or 0
+        if w > 0 then
+            local spent = statCounters[n] or 0
+            local score = w / (spent + 1)
+            if score > bestScore then
+                bestScore = score
+                best = n
+            end
+        end
+    end
+    return best
+end
+
+local function statLoop()
+    task.wait(1)
+    while running do
+        if Config.AutoStats then
+        pcall(function()
+            local pts = getPoints()
+            if pts and pts > 0 then
+                local name = pickStat()
+                if name then
+                    for _ = 1, math.min(pts, 20) do
+                        local res = invoke("AddPoint", name, 1)
+                        if res == nil then break end
+                        statCounters[name] = (statCounters[name] or 0) + 1
+                    end
+                end
+            end
+        end)
+        end
+        task.wait(1)
+    end
+end
+
+local hakiDone = {}
+local function hakiLoop()
+    task.wait(3)
+    while running do
+        if Config.AutoHaki then
+        pcall(function()
+            local list = {
+                {"Buso"},
+                {"Geppo"},
+                {"Soru"},
+                {"Ken"},
+            }
+            for _, row in ipairs(list) do
+                local key = row[1]
+                if not hakiDone[key] then
+                    local res = invoke("BuyHaki", key)
+                    if res ~= nil then
+                        hakiDone[key] = true
+                        log("Haki:", key, tostring(res))
+                    end
+                end
+            end
+        end)
+        end
+        task.wait(8)
+    end
+end
+
+local styleDone = {}
+local function styleLoop()
+    task.wait(5)
+    while running do
+        if Config.AutoFightingStyle then
+        pcall(function()
+            local list = {
+                {"BlackbeardReward", "Sword", "1"},
+                {"BlackbeardReward", "Sword", "2"},
+                {"BlackbeardReward", "Gun", "1"},
+                {"BlackbeardReward", "Gun", "2"},
+                {"BlackbeardReward", "FightingStyle", "1"},
+                {"BlackbeardReward", "FightingStyle", "2"},
+            }
+            for _, row in ipairs(list) do
+                local key = table.concat(row, ":")
+                if not styleDone[key] then
+                    local ok, res = pcall(function()
+                        return CommF:InvokeServer(row[1], row[2], row[3])
+                    end)
+                    if ok and res ~= nil then
+                        styleDone[key] = true
+                        log("Style:", key, tostring(res))
+                    end
+                end
+            end
+        end)
+        end
+        task.wait(10)
+    end
+end
+
+local fruitCooldown = {}
+local function fruitSniperLoop()
+    while running do
+        if Config.AutoFruitSniper then
+            pcall(function()
+                for _, group in ipairs({"Primary", "Normal"}) do
+                    for _, fruit in ipairs(Config.Fruits[group] or {}) do
+                        if not running or not Config.AutoFruitSniper then return end
+                        if os.clock() >= (fruitCooldown[fruit] or 0) then
+                            local ok, res = pcall(function()
+                                return CommF:InvokeServer("Cousin", "Buy", fruit)
+                            end)
+                            if ok and res ~= nil and res ~= false then
+                                log("Fruit:", fruit, tostring(res))
+                                local low = string.lower(tostring(res))
+                                if string.find(low, "buy", 1, true) or string.find(low, "success", 1, true) then
+                                    fruitCooldown[fruit] = os.clock() + 180
+                                else
+                                    fruitCooldown[fruit] = os.clock() + 15
+                                end
+                            end
+                            task.wait(0.6)
+                        end
+                    end
+                end
+            end)
+            task.wait(Config.FruitSniperDelay or 8)
+        else
+            task.wait(1)
+        end
+    end
+end
+
+local function chestLoop()
+    while running do
+        if not Config.AutoChest then
+            task.wait(1)
+        else
+        pcall(function()
+            for _, obj in ipairs(Workspace:GetChildren()) do
+                if string.find(obj.Name, "Chest", 1, true) then
+                    local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    local root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart")
+                    if prompt and root then
+                        tpTo(CFrame.new(root.Position + Vector3.new(0, 4, 0)))
+                        task.wait(0.3)
+                        pcall(function() fireproximityprompt(prompt) end)
+                        task.wait(0.4)
+                    end
+                end
+            end
+        end)
+        task.wait(4)
+        end
+    end
+end
+
+--========================= TEAM / SPAWN =========================
+local function setupTeam()
+    if Config.Team and #Config.Team > 0 then
+        pcall(function() CommF:InvokeServer("SetTeam", Config.Team) end)
+        log("Team ->", Config.Team)
+    end
+    pcall(function() CommF:InvokeServer("SetSpawnPoint") end)
+end
+
+--========================= ANTI AFK / REJOIN =========================
+local function antiAfk()
+    if not Config.AntiAFK then return end
+    LP.Idled:Connect(function()
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new(0, 0))
+        end)
+    end)
+end
+
+local function rejoinWatch()
+    if not Config.AutoRejoin then return end
+    task.spawn(function()
+        while running do
+            task.wait(2)
+            if not LP or LP.Parent == nil then
+                pcall(function()
+                    TeleportService:Teleport(game.PlaceId, LP)
+                end)
+                break
+            end
+        end
+    end)
+end
+
+--========================= GUI =========================
+local function makeGui()
+    local parent
+    if typeof(gethui) == "function" then
+        local ok, h = pcall(gethui)
+        if ok and h then parent = h end
+    end
+    parent = parent or game:GetService("CoreGui")
+
+    local old = parent:FindFirstChild("KaitunUI")
+    if old then old:Destroy() end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "KaitunUI"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = parent
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Main"
+    frame.Size = UDim2.new(0, 210, 0, 350)
+    frame.Position = UDim2.new(0, 20, 0, 120)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = sg
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 30)
+    title.BackgroundColor3 = Color3.fromRGB(34, 34, 44)
+    title.BorderSizePixel = 0
+    title.Text = "KAITUN  •  v1.0"
+    title.TextColor3 = Color3.fromRGB(120, 220, 160)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 14
+    title.Parent = frame
+
+    local list = Instance.new("Frame")
+    list.Size = UDim2.new(1, -16, 1, -46)
+    list.Position = UDim2.new(0, 8, 0, 38)
+    list.BackgroundTransparency = 1
+    list.Parent = frame
+
+    local ui = Instance.new("UIListLayout")
+    ui.Padding = UDim.new(0, 4)
+    ui.Parent = list
+
+    local toggles = {
+        {"Farm (kaitun)", "AutoFarm"},
+        {"Auto Quest",    "AutoQuest"},
+        {"Auto Attack",   "AutoAttack"},
+        {"Auto Stats",    "AutoStats"},
+        {"Auto Haki",     "AutoHaki"},
+        {"Fruit Sniper",  "AutoFruitSniper"},
+        {"Auto Chest",    "AutoChest"},
+        {"Anti AFK",      "AntiAFK"},
+    }
+
+    local buttons = {}
+    local function refresh()
+        for _, b in ipairs(buttons) do
+            local on = Config[b[2]]
+            b[1].Text = (on and "[ON]  " or "[OFF] ") .. b[2]
+            b[1].TextColor3 = on and Color3.fromRGB(120, 230, 150) or Color3.fromRGB(160, 160, 170)
+        end
+    end
+
+    for _, row in ipairs(toggles) do
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, 0, 0, 28)
+        b.BackgroundColor3 = Color3.fromRGB(28, 28, 36)
+        b.BorderSizePixel = 0
+        b.Font = Enum.Font.Gotham
+        b.TextSize = 12
+        b.TextXAlignment = Enum.TextXAlignment.Left
+        b.Parent = list
+        b.MouseButton1Click:Connect(function()
+            Config[row[2]] = not Config[row[2]]
+            refresh()
+        end)
+        table.insert(buttons, {b, row[2]})
+    end
+
+    refresh()
+
+    local status = Instance.new("TextLabel")
+    status.Size = UDim2.new(1, -16, 0, 30)
+    status.Position = UDim2.new(0, 8, 1, -34)
+    status.BackgroundTransparency = 1
+    status.Font = Enum.Font.Gotham
+    status.TextSize = 11
+    status.TextColor3 = Color3.fromRGB(150, 150, 160)
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.Text = "LV 1 | 0 stat"
+    status.Parent = frame
+
+    task.spawn(function()
+        while running and sg.Parent do
+            status.Text = string.format("LV %d  |  stat %d  |  quest: %s",
+                getLevel(), getPoints(), tostring(lastQuest.name))
+            task.wait(1)
+        end
+    end)
+
+    return sg
+end
+
+--========================= START =========================
+getgenv().KaitunDestroy = function()
+    running = false
+    local parent = game:GetService("CoreGui")
+    local ui = parent:FindFirstChild("KaitunUI")
+    if ui then ui:Destroy() end
+    if typeof(gethui) == "function" then
+        local ok, h = pcall(gethui)
+        if ok and h then
+            local u2 = h:FindFirstChild("KaitunUI")
+            if u2 then u2:Destroy() end
+        end
+    end
+end
+
+local function start()
+    if not CommF then
+        notify("Kaitun", "Không tìm thấy Remotes.CommF_ — script chỉ farm được, không nhận quest.")
+    end
+    makeGui()
+    setupTeam()
+    antiAfk()
+    rejoinWatch()
+
+    task.spawn(farmLoop)
+    task.spawn(statLoop)
+    task.spawn(hakiLoop)
+    task.spawn(styleLoop)
+    task.spawn(fruitSniperLoop)
+    task.spawn(chestLoop)
+
+    notify("Kaitun v1.0", "Đã bật. Panel ở góc trái trên.")
+    log("Đã bật. Char:", LP.Name, "LV:", getLevel())
+end
+
+start()
