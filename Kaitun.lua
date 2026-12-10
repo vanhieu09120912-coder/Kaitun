@@ -1,5 +1,5 @@
 --=====================================================================
---  KAITUN BLOX FRUITS  •  ALL IN ONE   (standalone, v1.0)
+--  KAITUN BLOX FRUITS  •  ALL IN ONE   (standalone, v1.2)
 --  Farm level / quest / fruit / stat / haki / chest / anti-afk
 --  Không cần key, không load file ngoài. Chỉnh hết ở bảng Config.
 --=====================================================================
@@ -16,6 +16,7 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 local TeleportService    = game:GetService("TeleportService")
 local Workspace          = game:GetService("Workspace")
 local TweenService       = game:GetService("TweenService")
+local RunService         = game:GetService("RunService")
 
 local LP   = Players.LocalPlayer
 local unpackFn = table.unpack or unpack
@@ -41,8 +42,14 @@ local Config = {
 
     AutoReset         = true,          -- rơi khỏi map thì tự chết để hồi sinh
     FruitSniperDelay  = 8,             -- giây giữa 2 lượt quét trái
-    AttackSpeed       = 0.12,          -- giây giữa 2 lần đánh
-    AttackRange       = 4,             -- khoảng cách đứng trước đám quái
+    AttackSpeed       = 0.08,          -- giây giữa 2 lần đánh (nhỏ hơn = nhanh hơn, quá nhỏ dễ bị kick)
+    FastAttack        = true,          -- đánh nhanh qua remote của game (tự tắt nếu game không có)
+    AttackRange       = 4,             -- lùi ra sau đám quái (stud)
+    FarmHeight        = 10,            -- đứng cao hơn đám quái (stud) để giữ khoảng cách
+    HitboxSize        = 40,            -- phóng to hitbox quái NPC (0 = tắt)
+    HitRadius         = 60,            -- quái trong bán kính này đều bị đánh cùng lúc
+    AutoBuso          = true,          -- tự bật Haki vũ trang khi farm
+    NoClip            = true,          -- đi xuyên vật cản khi farm
     BringMob          = true,          -- gom quái cùng loại về 1 chỗ
     BringRadius       = 350,           -- gom quái trong bán kính này (stud)
     Weapon            = "Melee",       -- đánh thường bằng: "Melee" | "Sword" | "Blox Fruit"
@@ -335,9 +342,42 @@ local function equipWeapon()
     return tool
 end
 
-local function attackOnce()
-    if not LP.Character then return end
-    local tool = equipWeapon()
+-- remote đánh của game (bản mới dùng Modules.Net)
+local Net, RegAttack, RegHit
+task.spawn(function()
+    pcall(function()
+        Net = ReplicatedStorage:WaitForChild("Modules", 10):WaitForChild("Net", 10)
+        RegAttack = Net:WaitForChild("RE/RegisterAttack", 5)
+        RegHit = Net:WaitForChild("RE/RegisterHit", 5)
+    end)
+    if RegAttack and RegHit then
+        log("FastAttack: đã tìm thấy remote đánh")
+    else
+        log("FastAttack: không thấy remote, dùng click thường")
+    end
+end)
+
+local attackTargets = {}
+
+local function fastHit(targets)
+    if not (Config.FastAttack and RegAttack and RegHit) then return false end
+    local list, first = {}, nil
+    for _, m in ipairs(targets) do
+        local h = m:FindFirstChildOfClass("Humanoid")
+        local part = m:FindFirstChild("Head") or m:FindFirstChild("HumanoidRootPart")
+        if h and h.Health > 0 and part then
+            first = first or part
+            table.insert(list, {m, part})
+        end
+    end
+    if not first then return false end
+    return (pcall(function()
+        RegAttack:FireServer(0)
+        RegHit:FireServer(first, list)
+    end))
+end
+
+local function clickOnce(tool)
     if tool then pcall(function() tool:Activate() end) end
     pcall(function()
         local cam = Workspace.CurrentCamera
@@ -345,14 +385,58 @@ local function attackOnce()
         VirtualUser:CaptureController()
         VirtualUser:ClickButton1(mid)
     end)
-    if Config.UseSkills then
-        for _, key in ipairs(Config.FruitSkills) do
-            pcall(function()
-                VirtualInputManager:SendKeyEvent(true, key, false, game)
-                task.wait(0.02)
-                VirtualInputManager:SendKeyEvent(false, key, false, game)
-            end)
+end
+
+local lastSkill = 0
+local function useSkills()
+    if not Config.UseSkills or os.clock() - lastSkill < 1 then return end
+    lastSkill = os.clock()
+    for _, key in ipairs(Config.FruitSkills) do
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, key, false, game)
+            task.wait(0.02)
+            VirtualInputManager:SendKeyEvent(false, key, false, game)
+        end)
+    end
+end
+
+-- luồng đánh riêng, chạy liên tục khi đang có quái
+local function attackLoop()
+    while running do
+        if Config.AutoFarm and Config.AutoAttack and #attackTargets > 0 and getChar() then
+            local tool = equipWeapon()
+            fastHit(attackTargets)
+            clickOnce(tool)
+            task.spawn(useSkills)
+            task.wait(math.max(Config.AttackSpeed or 0.08, 0.03))
+        else
+            task.wait(0.15)
         end
+    end
+end
+
+local function autoBuso()
+    if not Config.AutoBuso then return end
+    local char = LP.Character
+    if char and not char:FindFirstChild("HasBuso") then
+        invoke("Buso")
+    end
+end
+
+-- đi xuyên vật cản khi đang farm
+local noclipConn
+local function setNoClip(on)
+    if on and not noclipConn then
+        noclipConn = RunService.Stepped:Connect(function()
+            local char = LP.Character
+            if not char then return end
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+            end
+        end)
+    elseif not on and noclipConn then
+        noclipConn:Disconnect()
+        noclipConn = nil
     end
 end
 
@@ -395,6 +479,20 @@ local function moveTo(cf)
     return false
 end
 
+-- phóng to hitbox quái NPC (chỉ quái trong Workspace.Enemies, không đụng người chơi)
+local function expandHitbox(m)
+    local size = Config.HitboxSize or 0
+    if size <= 0 then return end
+    local r = m:FindFirstChild("HumanoidRootPart")
+    if r and r.Size.X < size then
+        pcall(function()
+            r.Size = Vector3.new(size, size, size)
+            r.Transparency = 0.85
+            r.CanCollide = false
+        end)
+    end
+end
+
 local function bringMobs(name, point)
     pcall(function() sethiddenproperty(LP, "SimulationRadius", math.huge) end)
     for _, m in ipairs(findEnemies(name)) do
@@ -412,11 +510,33 @@ local function bringMobs(name, point)
     end
 end
 
+local function nearTargets(name, center)
+    local out = {}
+    for _, m in ipairs(findEnemies(name)) do
+        local r = m:FindFirstChild("HumanoidRootPart")
+        if r and (r.Position - center).Magnitude <= (Config.HitRadius or 60) then
+            expandHitbox(m)
+            table.insert(out, m)
+        end
+    end
+    return out
+end
+
 --========================= LOOPS =========================
+local function standAt(center)
+    return CFrame.new(center + Vector3.new(0, Config.FarmHeight or 10, Config.AttackRange or 4), center)
+end
+
+local function stopFarmState()
+    attackTargets = {}
+    setFloat(false)
+    setNoClip(false)
+end
+
 local function farmLoop()
     while running do
         if not Config.AutoFarm then
-            setFloat(false)
+            stopFarmState()
             task.wait(0.5)
         else
             local ok = pcall(function()
@@ -425,14 +545,14 @@ local function farmLoop()
                 local enemies = findEnemies(name)
 
                 if #enemies == 0 then
-                    setFloat(false)
+                    stopFarmState()
                     ensureQuest()
                     task.wait(1)
                     return
                 end
 
                 local _, hum, root = getChar()
-                if not root then task.wait(0.5) return end
+                if not root then attackTargets = {} task.wait(0.5) return end
                 if Config.AutoReset and root.Position.Y < -300 then
                     pcall(function() hum.Health = 0 end)
                     task.wait(3)
@@ -450,26 +570,29 @@ local function farmLoop()
                 if not (th and troot) then task.wait(0.2) return end
 
                 local center = troot.Position
-                local standCF = CFrame.new(center + Vector3.new(0, 0, Config.AttackRange), center)
+                local standCF = standAt(center)
+                setNoClip(Config.NoClip)
                 if not moveTo(standCF) then return end
                 setFloat(true)
+                autoBuso()
 
                 local t0 = os.clock()
-                while running and Config.AutoFarm and th.Parent and th.Health > 0 and (os.clock() - t0) < 20 do
+                while running and Config.AutoFarm and th.Parent and th.Health > 0 and (os.clock() - t0) < 25 do
                     local _, _, r = getChar()
                     if not r then break end
                     if Config.BringMob then
                         bringMobs(name, CFrame.new(center))
                     else
                         center = troot.Position
-                        standCF = CFrame.new(center + Vector3.new(0, 0, Config.AttackRange), center)
+                        standCF = standAt(center)
                     end
                     pcall(function() r.CFrame = standCF end)
-                    if Config.AutoAttack then attackOnce() end
-                    task.wait(Config.AttackSpeed)
+                    attackTargets = nearTargets(name, center)
+                    task.wait(0.1)
                 end
+                attackTargets = {}
             end)
-            if not ok then task.wait(0.3) end
+            if not ok then attackTargets = {} task.wait(0.3) end
             task.wait(0.05)
         end
     end
@@ -689,7 +812,7 @@ local function makeGui()
 
     local frame = Instance.new("Frame")
     frame.Name = "Main"
-    frame.Size = UDim2.new(0, 210, 0, 390)
+    frame.Size = UDim2.new(0, 210, 0, 425)
     frame.Position = UDim2.new(0, 20, 0, 120)
     frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
     frame.BorderSizePixel = 0
@@ -701,7 +824,7 @@ local function makeGui()
     title.Size = UDim2.new(1, 0, 0, 30)
     title.BackgroundColor3 = Color3.fromRGB(34, 34, 44)
     title.BorderSizePixel = 0
-    title.Text = "KAITUN  •  v1.1"
+    title.Text = "KAITUN  •  v1.2"
     title.TextColor3 = Color3.fromRGB(120, 220, 160)
     title.Font = Enum.Font.GothamBold
     title.TextSize = 14
@@ -722,6 +845,7 @@ local function makeGui()
         {"Auto Quest",    "AutoQuest"},
         {"Auto Attack",   "AutoAttack"},
         {"Gom quái",      "BringMob"},
+        {"Đánh nhanh",    "FastAttack"},
         {"Auto Stats",    "AutoStats"},
         {"Auto Haki",     "AutoHaki"},
         {"Fruit Sniper",  "AutoFruitSniper"},
@@ -781,6 +905,7 @@ end
 --========================= START =========================
 getgenv().KaitunDestroy = function()
     running = false
+    pcall(stopFarmState)
     local parent = game:GetService("CoreGui")
     local ui = parent:FindFirstChild("KaitunUI")
     if ui then ui:Destroy() end
@@ -803,13 +928,14 @@ local function start()
     rejoinWatch()
 
     task.spawn(farmLoop)
+    task.spawn(attackLoop)
     task.spawn(statLoop)
     task.spawn(hakiLoop)
     task.spawn(styleLoop)
     task.spawn(fruitSniperLoop)
     task.spawn(chestLoop)
 
-    notify("Kaitun v1.1", "Đã bật. Panel ở góc trái trên.")
+    notify("Kaitun v1.2", "Đã bật. Panel ở góc trái trên.")
     log("Đã bật. Char:", LP.Name, "LV:", getLevel())
 end
 
