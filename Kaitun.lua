@@ -15,6 +15,7 @@ local VirtualUser        = game:GetService("VirtualUser")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local TeleportService    = game:GetService("TeleportService")
 local Workspace          = game:GetService("Workspace")
+local TweenService       = game:GetService("TweenService")
 
 local LP   = Players.LocalPlayer
 local unpackFn = table.unpack or unpack
@@ -41,8 +42,12 @@ local Config = {
     AutoReset         = true,          -- rơi khỏi map thì tự chết để hồi sinh
     FruitSniperDelay  = 8,             -- giây giữa 2 lượt quét trái
     AttackSpeed       = 0.12,          -- giây giữa 2 lần đánh
-    AttackRange       = 8,             -- khoảng cách đứng so với mob
-    BringMob          = true,          -- kéo mob theo (tp mob -> tp lại)
+    AttackRange       = 4,             -- khoảng cách đứng trước đám quái
+    BringMob          = true,          -- gom quái cùng loại về 1 chỗ
+    BringRadius       = 350,           -- gom quái trong bán kính này (stud)
+    Weapon            = "Melee",       -- đánh thường bằng: "Melee" | "Sword" | "Blox Fruit"
+    UseSkills         = false,         -- true = xả thêm skill Z X C V
+    TweenSpeed        = 300,           -- tốc độ bay tới quái ở xa
 
     FruitSkills       = {"Z", "X", "C", "V"},
 
@@ -303,25 +308,44 @@ local function getFruitTool()
     return nil
 end
 
-local function equipFruit()
+local function getWeaponTool()
+    local want = Config.Weapon or "Melee"
     local char = LP.Character
-    if not char then return end
-    if char:FindFirstChildOfClass("Tool") then return end
     local bp = LP:FindFirstChild("Backpack")
-    if not bp then return end
-    local tool = getFruitTool()
-    if tool and tool.Parent == bp then
-        local hum = char:FindFirstChildOfClass("Humanoid")
-        if hum then pcall(function() hum:EquipTool(tool) end) end
+    for _, holder in ipairs({char, bp}) do
+        if holder then
+            for _, t in ipairs(holder:GetChildren()) do
+                if t:IsA("Tool") and t.ToolTip == want then return t end
+            end
+        end
     end
+    if want == "Blox Fruit" then return getFruitTool() end
+    return nil
+end
+
+local function equipWeapon()
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return nil end
+    local tool = getWeaponTool()
+    if not tool then return char:FindFirstChildOfClass("Tool") end
+    if tool.Parent ~= char then
+        pcall(function() hum:EquipTool(tool) end)
+    end
+    return tool
 end
 
 local function attackOnce()
-    local char = LP.Character
-    if not char then return end
-    equipFruit()
-    local tool = char:FindFirstChildOfClass("Tool")
-    if tool then
+    if not LP.Character then return end
+    local tool = equipWeapon()
+    if tool then pcall(function() tool:Activate() end) end
+    pcall(function()
+        local cam = Workspace.CurrentCamera
+        local mid = cam and cam.ViewportSize / 2 or Vector2.new(400, 300)
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton1(mid)
+    end)
+    if Config.UseSkills then
         for _, key in ipairs(Config.FruitSkills) do
             pcall(function()
                 VirtualInputManager:SendKeyEvent(true, key, false, game)
@@ -329,55 +353,122 @@ local function attackOnce()
                 VirtualInputManager:SendKeyEvent(false, key, false, game)
             end)
         end
-        pcall(function() tool:Activate() end)
     end
-    pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:ClickButton1(Vector2.new(0, 0))
-    end)
+end
+
+--========================= MOVE / BRING =========================
+local function setFloat(on)
+    local _, _, root = getChar()
+    if not root then return end
+    local bv = root:FindFirstChild("KaitunFloat")
+    if on and not bv then
+        bv = Instance.new("BodyVelocity")
+        bv.Name = "KaitunFloat"
+        bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+        bv.Velocity = Vector3.zero
+        bv.Parent = root
+    elseif not on and bv then
+        bv:Destroy()
+    end
+end
+
+-- gần thì dịch chuyển, xa thì bay (tween) cho đỡ bị kick
+local function moveTo(cf)
+    local _, _, root = getChar()
+    if not root then return false end
+    local dist = (root.Position - cf.Position).Magnitude
+    if dist < 150 then
+        pcall(function() root.CFrame = cf end)
+        return true
+    end
+    setFloat(true)
+    local t = dist / math.max(Config.TweenSpeed or 300, 50)
+    local tw = TweenService:Create(root, TweenInfo.new(t, Enum.EasingStyle.Linear), {CFrame = cf})
+    tw:Play()
+    local t0 = os.clock()
+    while os.clock() - t0 < t + 1 do
+        if tw.PlaybackState == Enum.PlaybackState.Completed then return true end
+        if not running or not Config.AutoFarm or not getChar() then break end
+        task.wait(0.1)
+    end
+    tw:Cancel()
+    return false
+end
+
+local function bringMobs(name, point)
+    pcall(function() sethiddenproperty(LP, "SimulationRadius", math.huge) end)
+    for _, m in ipairs(findEnemies(name)) do
+        local h = m:FindFirstChildOfClass("Humanoid")
+        local r = m:FindFirstChild("HumanoidRootPart")
+        if h and r and (r.Position - point.Position).Magnitude <= (Config.BringRadius or 350) then
+            pcall(function()
+                r.CanCollide = false
+                r.CFrame = point
+                r.AssemblyLinearVelocity = Vector3.zero
+                h.WalkSpeed = 0
+                h.JumpPower = 0
+            end)
+        end
+    end
 end
 
 --========================= LOOPS =========================
 local function farmLoop()
     while running do
         if not Config.AutoFarm then
+            setFloat(false)
             task.wait(0.5)
         else
             local ok = pcall(function()
-            refreshQuest()
-            local name = lastQuest.name
-            local enemies = findEnemies(name)
+                refreshQuest()
+                local name = lastQuest.name
+                local enemies = findEnemies(name)
 
-            if #enemies == 0 then
-                ensureQuest()
-                task.wait(1)
-                return
-            end
+                if #enemies == 0 then
+                    setFloat(false)
+                    ensureQuest()
+                    task.wait(1)
+                    return
+                end
 
-            local target = enemies[1]
-            local th = target:FindFirstChildOfClass("Humanoid")
-            local troot = target:FindFirstChild("HumanoidRootPart")
-            if not (th and troot) then task.wait(0.2) return end
+                local _, hum, root = getChar()
+                if not root then task.wait(0.5) return end
+                if Config.AutoReset and root.Position.Y < -300 then
+                    pcall(function() hum.Health = 0 end)
+                    task.wait(3)
+                    return
+                end
 
-            local _, hum, root = getChar()
-            if not root then task.wait(0.5) return end
-            if Config.AutoReset and root.Position.Y < -300 then
-                pcall(function() hum.Health = 0 end)
-                task.wait(3)
-                return
-            end
-
-            local t0 = os.clock()
-            while running and Config.AutoFarm and th.Parent and th.Health > 0 and (os.clock() - t0) < 6 do
-                local _, _, r = getChar()
-                if not r then break end
-                pcall(function()
-                    r.CFrame = troot.CFrame * CFrame.new(0, Config.AttackRange * 0.6, Config.AttackRange * 0.4)
+                -- đánh con gần nhất trước
+                table.sort(enemies, function(x, y)
+                    return (x.HumanoidRootPart.Position - root.Position).Magnitude
+                         < (y.HumanoidRootPart.Position - root.Position).Magnitude
                 end)
-                if Config.AutoAttack then attackOnce() end
-                task.wait(Config.AttackSpeed)
-            end
-        end)
+                local target = enemies[1]
+                local th = target:FindFirstChildOfClass("Humanoid")
+                local troot = target:FindFirstChild("HumanoidRootPart")
+                if not (th and troot) then task.wait(0.2) return end
+
+                local center = troot.Position
+                local standCF = CFrame.new(center + Vector3.new(0, 0, Config.AttackRange), center)
+                if not moveTo(standCF) then return end
+                setFloat(true)
+
+                local t0 = os.clock()
+                while running and Config.AutoFarm and th.Parent and th.Health > 0 and (os.clock() - t0) < 20 do
+                    local _, _, r = getChar()
+                    if not r then break end
+                    if Config.BringMob then
+                        bringMobs(name, CFrame.new(center))
+                    else
+                        center = troot.Position
+                        standCF = CFrame.new(center + Vector3.new(0, 0, Config.AttackRange), center)
+                    end
+                    pcall(function() r.CFrame = standCF end)
+                    if Config.AutoAttack then attackOnce() end
+                    task.wait(Config.AttackSpeed)
+                end
+            end)
             if not ok then task.wait(0.3) end
             task.wait(0.05)
         end
@@ -598,7 +689,7 @@ local function makeGui()
 
     local frame = Instance.new("Frame")
     frame.Name = "Main"
-    frame.Size = UDim2.new(0, 210, 0, 350)
+    frame.Size = UDim2.new(0, 210, 0, 390)
     frame.Position = UDim2.new(0, 20, 0, 120)
     frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
     frame.BorderSizePixel = 0
@@ -610,7 +701,7 @@ local function makeGui()
     title.Size = UDim2.new(1, 0, 0, 30)
     title.BackgroundColor3 = Color3.fromRGB(34, 34, 44)
     title.BorderSizePixel = 0
-    title.Text = "KAITUN  •  v1.0"
+    title.Text = "KAITUN  •  v1.1"
     title.TextColor3 = Color3.fromRGB(120, 220, 160)
     title.Font = Enum.Font.GothamBold
     title.TextSize = 14
@@ -630,6 +721,7 @@ local function makeGui()
         {"Farm (kaitun)", "AutoFarm"},
         {"Auto Quest",    "AutoQuest"},
         {"Auto Attack",   "AutoAttack"},
+        {"Gom quái",      "BringMob"},
         {"Auto Stats",    "AutoStats"},
         {"Auto Haki",     "AutoHaki"},
         {"Fruit Sniper",  "AutoFruitSniper"},
@@ -717,7 +809,7 @@ local function start()
     task.spawn(fruitSniperLoop)
     task.spawn(chestLoop)
 
-    notify("Kaitun v1.0", "Đã bật. Panel ở góc trái trên.")
+    notify("Kaitun v1.1", "Đã bật. Panel ở góc trái trên.")
     log("Đã bật. Char:", LP.Name, "LV:", getLevel())
 end
 
