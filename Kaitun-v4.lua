@@ -1,5 +1,5 @@
 --=====================================================================
---  KAITUN BLOX FRUITS  •  ALL IN ONE   (v4.0)
+--  KAITUN BLOX FRUITS  •  ALL IN ONE   (v4.2)
 --  Một file duy nhất. Không key, không load file ngoài.
 --  Cấu hình hết ở bảng Config bên dưới (hoặc dán getgenv().Setting).
 --
@@ -57,8 +57,21 @@ local Config = {
     AutoReset         = true,
 
     -- ---- Di chuyển / farm ----
-    FarmHeight        = 5,             -- đứng cao hơn quái (stud)
-    AttackRange       = 3,             -- lùi ra sau quái (stud)
+    -- vị trí đứng so với quái (giống hub trong video: X 0, Y 20, Z 15)
+    PosX              = 0,
+    PosY              = 20,            -- đứng cao hơn quái
+    PosZ              = 15,            -- lùi ra xa quái
+    SpinPos           = true,          -- xoay vòng quanh quái cho khó bị đánh trúng
+    SpinSpeed         = 2,
+    -- tự hồi máu
+    AutoRetreat       = true,          -- máu thấp thì bay lên trời hồi máu
+    SafeHealth        = 35,            -- % máu thì bỏ chạy
+    ResumeHealth      = 80,            -- % máu thì quay lại đánh
+    SafeHeight        = 200,           -- bay cao bao nhiêu stud khi hồi máu
+    -- game tiếng Việt dịch luôn tên quái trên bảng quest -> không khớp tên thật
+    -- bật cái này thì không khớp tên vẫn đánh quái gần nhất
+    FarmAnyMob        = true,
+    FarmRadius        = 2000,          -- chỉ đánh quái trong bán kính này (stud)
     TweenSpeed        = 300,           -- tốc độ bay (stud/s)
     TeleportRange     = 120,           -- xa hơn mức này thì bay, gần hơn thì dịch chuyển
     NoClip            = true,          -- xuyên vật cản khi đang farm
@@ -709,12 +722,47 @@ end
 
 --========================= LOOPS =========================
 local attackTargets = {}
+local farmInfo = "chưa có"
 
+-- vị trí đứng: cao PosY, cách PosZ, có thể xoay vòng quanh quái
 local function standAt(center)
-    return CFrame.new(
-        center + Vector3.new(0, Config.FarmHeight or 5, Config.AttackRange or 3),
-        center
-    )
+    local x, y, z = Config.PosX or 0, Config.PosY or 20, Config.PosZ or 15
+    if Config.SpinPos and z > 0 then
+        local a = os.clock() * (Config.SpinSpeed or 2)
+        x, z = x + math.cos(a) * z, math.sin(a) * z
+    end
+    if x == 0 and z == 0 then z = 0.1 end
+    return CFrame.new(center + Vector3.new(x, y, z), center)
+end
+
+--========================= HỒI MÁU =========================
+local retreating = false
+
+local function hpPercent()
+    local _, hum = getChar()
+    if not hum or hum.MaxHealth <= 0 then return 100 end
+    return hum.Health / hum.MaxHealth * 100
+end
+
+local function lowHealth()
+    return Config.AutoRetreat and hpPercent() < (Config.SafeHealth or 35)
+end
+
+-- bay thẳng lên cao, đứng yên tới khi hồi đủ máu
+local function retreat()
+    attackTargets = {}
+    local root = getRoot()
+    if not root then return end
+    retreating = true
+    local safeCF = CFrame.new(root.Position + Vector3.new(0, Config.SafeHeight or 200, 0))
+    setFloat(true)
+    local t0 = os.clock()
+    while alive() and getChar() and hpPercent() < (Config.ResumeHealth or 80) and os.clock() - t0 < 90 do
+        local r = getRoot()
+        if r then pcall(function() r.CFrame = safeCF end) end
+        task.wait(0.2)
+    end
+    retreating = false
 end
 
 local function stopFarmState()
@@ -821,12 +869,22 @@ local function farmLoop()
                 end
 
                 local target = nearestEnemy(name, root.Position)
+                -- không khớp tên quest (game dịch tên quái) -> đánh quái gần nhất
+                if not target and name and Config.FarmAnyMob then
+                    local m, d = nearestEnemy(nil, root.Position)
+                    if m and d <= (Config.FarmRadius or 2000) then
+                        target = m
+                        name = m.Name
+                    end
+                end
                 if not target then
+                    farmInfo = "không thấy quái gần"
                     stopFarmState()
                     ensureQuest()
                     task.wait(1)
                     return
                 end
+                farmInfo = target.Name
 
                 local th = target:FindFirstChildOfClass("Humanoid")
                 local troot = target:FindFirstChild("HumanoidRootPart")
@@ -834,6 +892,7 @@ local function farmLoop()
                     task.wait(0.2)
                     return
                 end
+                if lowHealth() then retreat() return end
 
                 local center = troot.Position
                 local standCF = standAt(center)
@@ -856,6 +915,8 @@ local function farmLoop()
                         center = troot.Position
                         standCF = standAt(center)
                     end
+                    if lowHealth() then retreat() break end
+                    standCF = standAt(center)
                     pcall(function() r.CFrame = standCF end)
                     attackTargets = nearTargets(name, center)
 
@@ -1184,7 +1245,7 @@ local function makeGui()
 
     local frame = Instance.new("Frame")
     frame.Name = "Main"
-    frame.Size = UDim2.new(0, 232, 0, 512)
+    frame.Size = UDim2.new(0, 232, 0, 532)
     frame.Position = UDim2.new(0, 16, 0, 90)
     frame.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
     frame.BorderSizePixel = 0
@@ -1196,7 +1257,7 @@ local function makeGui()
     title.Size = UDim2.new(1, 0, 0, 34)
     title.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
     title.BorderSizePixel = 0
-    title.Text = "KAITUN  •  v4.0"
+    title.Text = "KAITUN  •  v4.2"
     title.TextColor3 = Color3.fromRGB(120, 220, 160)
     title.Font = Enum.Font.GothamBold
     title.TextSize = 14
@@ -1281,8 +1342,8 @@ local function makeGui()
     end)
 
     local status = Instance.new("TextLabel")
-    status.Size = UDim2.new(1, -16, 0, 40)
-    status.Position = UDim2.new(0, 8, 1, -46)
+    status.Size = UDim2.new(1, -16, 0, 58)
+    status.Position = UDim2.new(0, 8, 1, -62)
     status.TextWrapped = true
     status.TextYAlignment = Enum.TextYAlignment.Top
     status.BackgroundTransparency = 1
@@ -1298,8 +1359,8 @@ local function makeGui()
             local char = LP.Character
             local tool = char and char:FindFirstChildOfClass("Tool")
             status.Text = string.format(
-                "LV %d | quest: %s\nquái: %d | cầm: %s\nremote: %s | buso: %s",
-                getLevel(), tostring(currentQuest.name), #attackTargets,
+                "LV %d | máu: %d%%%s\nđánh: %s\nquái: %d | cầm: %s\nremote: %s | buso: %s",
+                getLevel(), math.floor(hpPercent()), retreating and " (đang hồi)" or "", farmInfo, #attackTargets,
                 tool and tool.Name or "không",
                 (RegAttack and RegHit) and "có" or "không",
                 hasBuso() and "bật" or "tắt")
@@ -1350,7 +1411,7 @@ local function start()
     task.spawn(chestLoop)
 
     scanQuest(true)
-    notify("Kaitun v4.0", "Đã bật. Panel góc trái trên.")
+    notify("Kaitun v4.2", "Đã bật. Panel góc trái trên.")
     log("Bật. Char:", LP.Name, "LV:", getLevel())
 end
 
